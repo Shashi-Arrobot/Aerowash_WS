@@ -1,0 +1,5 @@
+../Core/Src/modbus_crc.c:65:10:ModbusCRC_CheckTable	2
+../Core/Src/modbus_crc.c:79:10:ModbusCRC_CheckTableAbs	2
+../Core/Src/modbus_crc.c:95:10:ModbusCRC_Calc	5
+../Core/Src/modbus_crc.c:122:10:STM32CRC_IntCalc	5
+../Core/Src/modbus_crc.c:149:10:STM32CRC_CharCalc	5
