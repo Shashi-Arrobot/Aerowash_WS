@@ -1,0 +1,23 @@
+For a 0–10 V proportional valve powered from a 12 V supply, here are the best starting values in the GUI:
+
+1. Frequency (FREQ)
+If the valve has a 0–10 V analog control input (using an RC filter / PWM-to-voltage converter): 1000 – 2000 Hz (higher frequency filters into a cleaner, low-ripple DC voltage).
+If you are driving a proportional solenoid coil directly with PWM: 200 – 250 Hz (typical dither/PWM range for proportional coils; check your valve datasheet if it specifies an exact PWM frequency).
+2. Output Voltage Mapping (MIN_DUTY / MAX_DUTY)
+ADC Min Duty: 0.0 % (or raise to e.g. 10.0–15.0 % later if your valve doesn't start opening until ~1.5–2 V).
+ADC Max Duty: 83.3 % (10 V ÷ 12 V × 100% = 83.33%, so full pot = 10 V).
+3. Ramp & Smoothness (STEP / INTERVAL)
+Balanced (recommended start): Ramp Step = 2.0 – 5.0 %, Ramp Interval = 50 ms
+Gentle (reduces pressure spikes / water hammer): Ramp Step = 1.0 – 2.0 %, Ramp Interval = 50 ms
+4. Potentiometer Stability (DEADBAND / AVG)
+ADC Deadband: 20 counts (stops the valve from hunting/jittering when the knob is still).
+ADC Avg Samples: 8 samples (smooths electrical noise with no noticeable lag).
+
+
+Frequency (Hz, 1-20000):1000 / 200
+Ramp Step (%, 0.1-100):2.0 -5.0
+Ramp Interval (ms, 10-5000):50
+ADC Deadband (counts, 0-500):20
+ADC Avg Samples (1-64):8
+ADC Min Duty (%, 0-100):0.0
+ADC Max Duty (%, e.g. 83.3 for 10V/12V):83.3
