@@ -1,7 +1,0 @@
-../Core/Src/sbus.c:21:16:valid_end_byte	16	static
-../Core/Src/sbus.c:32:13:decode_frame	72	static,ignoring_inline_asm
-../Core/Src/sbus.c:114:6:SBUS_Init	24	static,ignoring_inline_asm
-../Core/Src/sbus.c:134:6:SBUS_ProcessByte	16	static
-../Core/Src/sbus.c:163:9:SBUS_GetData	40	static,ignoring_inline_asm
-../Core/Src/sbus.c:192:6:SBUS_UART_RxCpltCallback	16	static
-../Core/Src/sbus.c:207:6:SBUS_UART_ErrorCallback	32	static
