@@ -64,7 +64,8 @@ typedef struct
 #define RELAY_MOSFET_POWER_CH   1U     /* Relay CH1: MOSFET board power supply */
 #define RELAY_LAMP_RED_CH       2U     /* Relay CH2: Tower lamp RED */
 #define RELAY_LAMP_YELLOW_CH    3U     /* Relay CH3: Tower lamp YELLOW */
-#define RELAY_LAMP_GREEN_CH     4U     /* Relay CH4: Tower lamp GREEN + Buzzer */
+#define RELAY_LAMP_GREEN_CH     4U     /* Relay CH4: Tower lamp GREEN */
+#define RELAY_BUZZER_CH         5U     /* Relay CH5: Buzzer (Emergency only) */
 #define CONTACTOR_GPIO_Port     GPIOC
 #define CONTACTOR_Pin           GPIO_PIN_0
 #define RS485_TIMEOUT_MS        300U
@@ -928,7 +929,8 @@ int main(void)
         Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
         Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
         Relay_Set_Channel(RELAY_LAMP_RED_CH, 1U);
-        Debug_Print("\r\nEMERGENCY STOP! Contactor OFF, Relay CH1 OFF, RED ON, PWM 0%. Reset MCU to restart.\r\n");
+        Relay_Set_Channel(RELAY_BUZZER_CH, 1U);
+        Debug_Print("\r\nEMERGENCY STOP! Contactor OFF, Relay CH1 OFF, RED+BUZZER ON, PWM 0%. Reset MCU to restart.\r\n");
       }
       HAL_Delay(50);
       continue;
@@ -946,48 +948,27 @@ int main(void)
     /* Read latest SBUS frame from AXL receiver. */
     SBUS_GetData(&rc);
 
+    uint8_t sbus_ok = (rc.valid && !rc.failsafe &&
+                       rc.channel[SBUS_CH_R_VERT_IDX] >= SBUS_MIN_VALID_VAL &&
+                       rc.channel[SBUS_CH_L_HORIZ_IDX] >= SBUS_MIN_VALID_VAL) ? 1U : 0U;
+
+    /* Before first valid remote signal: keep Contactor + MOSFET OFF, RED lamp ON. */
+    if (!system_armed)
     {
-      uint8_t sbus_ok = (rc.valid && !rc.failsafe &&
-                         rc.channel[SBUS_CH_R_VERT_IDX] >= SBUS_MIN_VALID_VAL &&
-                         rc.channel[SBUS_CH_L_HORIZ_IDX] >= SBUS_MIN_VALID_VAL) ? 1U : 0U;
-
-      /* Before first valid remote signal: keep Contactor + MOSFET OFF, RED lamp ON. */
-      if (!system_armed)
+      if (!sbus_ok)
       {
-        if (!sbus_ok)
-        {
-          continue;
-        }
+        continue;
+      }
 
-        /* Valid remote signal received: Contactor (PC0) ON first, then MOSFET Relay CH1, then GREEN. */
-        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
-        HAL_Delay(CONTACTOR_SETTLE_MS);
-        Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 1U);
-        Relay_Set_Channel(RELAY_LAMP_RED_CH, 0U);
-        Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
-        Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
-        system_armed = 1U;
-        Debug_Print("Valid SBUS link: Contactor ON -> MOSFET Relay CH1 ON -> GREEN ON.\r\n");
-      }
-      else
-      {
-        /* While armed, show YELLOW on temporary signal loss/failsafe, GREEN when active. */
-        static uint8_t prev_sbus_ok = 1U;
-        if (sbus_ok != prev_sbus_ok)
-        {
-          prev_sbus_ok = sbus_ok;
-          if (sbus_ok)
-          {
-            Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
-            Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
-          }
-          else
-          {
-            Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
-            Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 1U);
-          }
-        }
-      }
+      /* Valid remote signal received: Contactor (PC0) ON first, then MOSFET Relay CH1, then GREEN. */
+      HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
+      HAL_Delay(CONTACTOR_SETTLE_MS);
+      Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 1U);
+      Relay_Set_Channel(RELAY_LAMP_RED_CH, 0U);
+      Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+      Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
+      system_armed = 1U;
+      Debug_Print("Valid SBUS link: Contactor ON -> MOSFET Relay CH1 ON -> GREEN ON.\r\n");
     }
 
     /* Latch emergency stop when remote C1 button (SBUS CH11) toggles state. */
@@ -1099,11 +1080,37 @@ int main(void)
 #endif
 
     /* Step CH1..CH4 toward their latest target duties. */
-    for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
     {
-      if (target_duty[i] != current_duty[i])
+      uint8_t any_pwm_active = 0U;
+      static uint8_t prev_in_op = 0U;
+
+      for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
       {
-        PWM_Step_To_Duty(pwm_map[i].pwm_ch, pwm_frequency, &current_duty[i], target_duty[i]);
+        if (target_duty[i] != current_duty[i])
+        {
+          PWM_Step_To_Duty(pwm_map[i].pwm_ch, pwm_frequency, &current_duty[i], target_duty[i]);
+        }
+        if (current_duty[i] > 0.0f || target_duty[i] > 0.0f)
+        {
+          any_pwm_active = 1U;
+        }
+      }
+
+      /* Tower lamp: YELLOW ON when in operation (PWM > 0%) or signal lost; GREEN ON when idle & ready. */
+      uint8_t show_yellow = (!sbus_ok || any_pwm_active) ? 1U : 0U;
+      if (show_yellow != prev_in_op)
+      {
+        prev_in_op = show_yellow;
+        if (show_yellow)
+        {
+          Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
+          Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 1U);
+        }
+        else
+        {
+          Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+          Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
+        }
       }
     }
   }
