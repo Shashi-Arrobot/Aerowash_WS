@@ -2,7 +2,7 @@
 
 ## What This Project Does
 
-This project uses an **STM32F446RE** microcontroller as a bridge between an **AXL SBUS RC joystick receiver** and a **Waveshare Modbus RTU 4-Channel PWM** module (plus a Python desktop GUI over USB/UART for live tuning and manual override).
+This project uses an **STM32F446RE** microcontroller as a bridge between an **AXL SBUS RC joystick receiver**, a **Waveshare Modbus RTU 4-Channel PWM** module (Slave ID `1`), and a **Waveshare Industrial Modbus RTU 8-ch Relay Module (D)** (Slave ID `2`, Relay CH1 controlling MOSFET board power), plus a Python desktop GUI over USB/UART.
 
 It reads joystick stick positions from the RC receiver, applies deadband and smooth ramping, and sends Modbus RTU commands over RS485 to drive 4 independent PWM outputs (e.g., proportional valves/actuators on CH1–CH4).
 
@@ -48,7 +48,8 @@ Every **`50 ms`** (`PWM_RAMP_INTERVAL`), the STM32 runs the following pipeline:
    - **Decreasing / releasing stick (CH1–CH4):** Steps down quickly by **`-20.0%`** per `50 ms` (`PWM_RAMP_DOWN_STEP`) for fast shutoff.
 
 6. **Modbus RTU Transmission (`USART1`, `9600` baud, `8N1`, RS485):**
-   - Only when a channel's duty/frequency actually changes, the STM32 sends a Modbus RTU write frame to **Slave ID `1`** via `PWM4CH_WriteChannel`, reads back the channel state to verify, and logs the TX/RX frames + `STAT` telemetry to `USART2` (`115200` baud).
+   - At startup, after initializing PWM CH1–CH4 to `0%` and waiting `500 ms`, the STM32 commands **Relay CH1 ON** (Slave ID `2`) and leaves it always ON to power the MOSFET board.
+   - During operation, only when a channel's duty/frequency actually changes, the STM32 sends a Modbus RTU write frame to **Slave ID `1`** via `PWM4CH_WriteChannel` and logs TX/RX frames + `STAT` telemetry to `USART2` (`115200` baud).
 
 ---
 
@@ -56,7 +57,7 @@ Every **`50 ms`** (`PWM_RAMP_INTERVAL`), the STM32 runs the following pipeline:
 
 | Interface | Pins | Settings | Connected Device |
 | :--- | :--- | :--- | :--- |
-| **USART1 (RS485)** | `PB6` (TX), `PB7` (RX), `RS485_DE_RE` | `9600` baud, `8N1` | Waveshare Modbus RTU PWM 4CH (Slave ID `1`) |
+| **USART1 (RS485)** | `PB6` (TX), `PB7` (RX), `RS485_DE_RE` | `9600` baud, `8N1` | Waveshare PWM 4CH (ID `1`) & Relay 8CH (ID `2`, CH1 = MOSFET Power) |
 | **USART2 (USB/GUI)** | `PA2` (TX), `PA3` (RX) | `115200` baud, `8N1` | PC Serial Monitor / Python Control GUI |
 | **USART3 (SBUS)** | `PC11` (RX) | `100000` baud, `9E2` | AXL SBUS Receiver (externally inverted) |
 | **GPIO** | `POWER_EA`, `PC0` | Digital Out | Power enable (`POWER=ON/OFF`) & status pin |
@@ -76,7 +77,6 @@ Every **`50 ms`** (`PWM_RAMP_INTERVAL`), the STM32 runs the following pipeline:
      - `MIN_DUTY` / `MAX_DUTY` — e.g., `0.0%` to `83.3%` to cap a 12 V supply at 10 V.
      - `STEP` / `INTERVAL` / `DEADBAND` — adjust ramp smoothness and stick deadband.
      - `MODE=MANUAL` + `DUTY=<0..100>` — test outputs without the joystick, or `MODE=SBUS` to return to RC control.
-     - `POWER=ON` / `POWER=OFF` — toggle the `POWER_EA` output pin.
 
 3. **Items to Check in the Code:**
    - **GUI Telemetry Sync:** [`pwm_control_gui.py`](pwm_control_gui.py) currently parses single-channel `STAT` lines, whereas [`Core/Src/main.c`](Core/Src/main.c) outputs multi-channel `STAT CH2=... CH4=... VALID=... FAILSAFE=... CUR1=... CUR2=... CUR3=... CUR4=... FREQ=...`. Update `STAT_RE` in `pwm_control_gui.py` if you want live multi-channel readouts in the GUI.

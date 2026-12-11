@@ -1,0 +1,14 @@
+../Core/Src/relay8ch.c:47:13:put_u16	16	static
+../Core/Src/relay8ch.c:53:17:get_u16	16	static
+../Core/Src/relay8ch.c:58:13:add_crc	24	static
+../Core/Src/relay8ch.c:66:13:set_transmit_mode	24	static
+../Core/Src/relay8ch.c:81:13:clear_uart_rx	24	static
+../Core/Src/relay8ch.c:92:24:send_and_receive	40	static
+../Core/Src/relay8ch.c:161:6:RELAY8CH_Init	16	static
+../Core/Src/relay8ch.c:171:17:RELAY8CH_WriteChannel	40	static
+../Core/Src/relay8ch.c:213:17:RELAY8CH_WriteAll	40	static
+../Core/Src/relay8ch.c:238:17:RELAY8CH_ReadChannels	40	static
+../Core/Src/relay8ch.c:271:17:RELAY8CH_ReadInputs	40	static
+../Core/Src/relay8ch.c:304:17:RELAY8CH_SetMode	40	static
+../Core/Src/relay8ch.c:327:17:RELAY8CH_WriteAddress	40	static
+../Core/Src/relay8ch.c:353:17:RELAY8CH_ReadVersion	32	static

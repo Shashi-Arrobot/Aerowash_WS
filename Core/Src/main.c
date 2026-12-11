@@ -20,10 +20,14 @@
   *                                         1000..170  -> PWM CH4 0..100% duty
   *
   * PWM Module:
-  *         Slave ID = 1
+  *         Slave ID = 2
   *         Channels = CH1, CH2, CH3, CH4
-  *         Frequency = 250 Hz
+  *         Frequency = 150 Hz
   *         Duty = SBUS CH2 (CH1/CH2) & SBUS CH4 (CH3/CH4) with smooth ramp-up and fast ramp-down
+  *
+  * Relay Module (Modbus RTU 8-CH Relay D):
+  *         Slave ID = 1 (shares USART1 RS485 bus)
+  *         CH1 = MOSFET board power supply (turned ON after 500 ms startup delay, always ON)
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -33,6 +37,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "pwm4ch.h"
+#include "relay8ch.h"
 #include "sbus.h"
 
 #include <stdio.h>
@@ -53,17 +58,49 @@ typedef struct
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define PWM_DEFAULT_FREQ_HZ   250.0f
-#define PWM_RAMP_UP_STEP      5.0f   /* Smooth ramp up (% per interval) */
-#define PWM_RAMP_DOWN_STEP    20.0f  /* Fast ramp down on release (% per interval) */
-#define PWM_RAMP_INTERVAL     50U
-#define SBUS_CH_R_VERT_IDX    1U     /* SBUS CH2 (right vertical) -> PWM CH1/CH2 */
-#define SBUS_CH_L_HORIZ_IDX   3U     /* SBUS CH4 (left horizontal) -> PWM CH3/CH4 */
-#define SBUS_CENTER_VAL       1000U
-#define SBUS_HIGH_VAL         1811U
-#define SBUS_LOW_VAL          170U
-#define SBUS_DEFAULT_DEADBAND 10U
-#define RX_RING_SIZE          128U
+/* ---- Modbus / RS485 Devices (USART1, 9600 8N1) ---- */
+#define PWM_SLAVE_ID            2U     /* PWM 4CH = ID 2 */
+#define RELAY_SLAVE_ID          1U     /* Relay 8CH = ID 1 */
+#define RELAY_MOSFET_POWER_CH   1U     /* Relay CH1: MOSFET board power supply */
+#define RELAY_LAMP_RED_CH       2U     /* Relay CH2: Tower lamp RED */
+#define RELAY_LAMP_YELLOW_CH    3U     /* Relay CH3: Tower lamp YELLOW */
+#define RELAY_LAMP_GREEN_CH     4U     /* Relay CH4: Tower lamp GREEN + Buzzer */
+#define CONTACTOR_GPIO_Port     GPIOC
+#define CONTACTOR_Pin           GPIO_PIN_0
+#define RS485_TIMEOUT_MS        300U
+#define CONTACTOR_SETTLE_MS     200U   /* Delay after contactor ON before MOSFET relay ON */
+#define HW_SELF_TEST_ENABLE     0U     /* 1 = test on boot, 0 = normal SBUS operation */
+
+/* ---- PWM Defaults & Ramping ---- */
+#define PWM_DEFAULT_FREQ_HZ     150.0f
+#define PWM_CH1_MAX_DUTY        100.0f /* Max duty % for PWM CH1 at full stick */
+#define PWM_CH2_MAX_DUTY        100.0f /* Max duty % for PWM CH2 at full stick */
+#define PWM_CH3_MAX_DUTY        100.0f /* Max duty % for PWM CH3 at full stick */
+#define PWM_CH4_MAX_DUTY        100.0f /* Max duty % for PWM CH4 at full stick */
+#define PWM_RAMP_UP_STEP        5.0f   /* Smooth ramp up (% per interval) */
+#define PWM_RAMP_DOWN_STEP      20.0f  /* Fast ramp down on release (% per interval) */
+#define PWM_RAMP_INTERVAL       50U    /* Update interval (ms) */
+// #define PWM_RAMP_UP_STEP        100.0f /* Instant jump up (no ramp) */
+// #define PWM_RAMP_DOWN_STEP      100.0f /* Instant jump down (no ramp) */
+// #define PWM_RAMP_INTERVAL       20U    /* Update every 20 ms (10-20 ms at 38400 baud, 30-50 ms at 9600 baud) */
+
+
+/* ---- SBUS Receiver & Stick Mapping (USART3, 100000 9E2) ---- */
+#define SBUS_CH_R_VERT_IDX      1U     /* SBUS CH2 (right vertical) -> PWM CH1/CH2 */
+#define SBUS_CH_L_HORIZ_IDX     3U     /* SBUS CH4 (left horizontal) -> PWM CH3/CH4 */
+#define SBUS_CH_C1_IDX          10U    /* SBUS CH11 (C1 button): toggles ~100 <-> ~1800 */
+#define SBUS_C1_LOW_THRESH      500U
+#define SBUS_C1_HIGH_THRESH     1400U
+#define SBUS_CENTER_VAL         1000U
+#define SBUS_HIGH_VAL           1811U
+#define SBUS_LOW_VAL            170U
+#define SBUS_MIN_VALID_VAL      100U   /* Reject uninitialized 0 frames during receiver boot */
+#define SBUS_DEFAULT_DEADBAND   10U
+
+/* ---- Serial GUI Ring Buffer & Debug (USART2, 115200 8N1) ---- */
+#define RX_RING_SIZE            128U
+#define DEBUG_SERIAL_VERBOSE    0U     /* 0 = fast (errors + startup only), 1 = verbose TX/RX + STAT */
+#define SBUS_PRINT_AUX_CHANNELS 1U     /* 1 = print CH5..CH12 to find C1 button, 0 = off */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -79,6 +116,7 @@ UART_HandleTypeDef huart3;
 /* USER CODE BEGIN PV */
 PWM4CH_Bus pwm_bus;
 PWM4CH_Device pwm_dev;
+RELAY8CH_Device relay_dev;
 static SBUS_Data_t rc;
 
 static float pwm_frequency = PWM_DEFAULT_FREQ_HZ;
@@ -90,7 +128,15 @@ static uint8_t manual_mode = 0U;
 static float manual_duty = 0.0f;
 static float min_duty = 0.0f;
 static float max_duty = 100.0f;
+static float ch_max_duty[PWM4CH_CHANNELS] = {
+    PWM_CH1_MAX_DUTY,
+    PWM_CH2_MAX_DUTY,
+    PWM_CH3_MAX_DUTY,
+    PWM_CH4_MAX_DUTY
+};
 static float current_duty[PWM4CH_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
+static volatile uint8_t emergency_stop = 0U;
+static uint8_t system_armed = 0U;
 
 static const PWM_ChannelMap_t pwm_map[PWM4CH_CHANNELS] = {
     { 1U, SBUS_CH_R_VERT_IDX,  SBUS_CENTER_VAL, SBUS_LOW_VAL  }, /* PWM CH1: SBUS CH2 1000 -> 170  */
@@ -113,9 +159,16 @@ static void MX_USART2_UART_Init(void);
 static void MX_USART3_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static void Debug_Print(const char *msg);
+static void Print_Startup_Banner(void);
+static void Modbus_Scan_IDs(uint8_t max_id);
+static void PWM_Print_Config(PWM4CH_Device *dev);
+static void Hardware_Self_Test(void);
 static void Print_Frame(const char *name, uint8_t *frame, uint16_t len);
 static void PWM_Set_Duty(uint8_t ch, float freq, float duty);
 static void PWM_Step_To_Duty(uint8_t ch, float freq, float *cur_duty, float target_duty);
+static uint8_t Relay_Set_Channel(uint8_t ch, uint8_t state);
+static uint8_t Relay_Reset_Channel(uint8_t ch);
+static uint8_t Relay_Reset_All(void);
 static uint16_t SBUS_Filter_Channel(uint16_t raw, uint16_t min_val, uint16_t max_val,
                                     uint16_t *stable, uint8_t *initialized);
 static void Serial_Process_Commands(void);
@@ -175,6 +228,7 @@ static void PWM_Set_Duty(uint8_t ch, float freq, float duty)
         return;
     }
 
+#if DEBUG_SERIAL_VERBOSE
     Debug_Print("\r\n--------------------------------\r\n");
     Debug_Print("PWM WRITE REQUEST\r\n");
 
@@ -183,7 +237,8 @@ static void PWM_Set_Duty(uint8_t ch, float freq, float duty)
         uint32_t duty_x100 = (uint32_t)(duty * 100.0f + 0.5f);
 
         snprintf(msg, sizeof(msg),
-                 "Channel: CH%u\r\nFrequency argument: %lu.%02lu Hz\r\nDuty: %lu.%02lu %%\r\n",
+                 "Module ID: %u | Channel: CH%u\r\nFrequency argument: %lu.%02lu Hz\r\nDuty: %lu.%02lu %%\r\n",
+                 (unsigned int)pwm_dev.address,
                  (unsigned int)ch,
                  (unsigned long)(freq_x100 / 100U),
                  (unsigned long)(freq_x100 % 100U),
@@ -191,6 +246,7 @@ static void PWM_Set_Duty(uint8_t ch, float freq, float duty)
                  (unsigned long)(duty_x100 % 100U));
         Debug_Print(msg);
     }
+#endif
 
     /* Write channel with configured frequency and duty. */
     status = pwm_dev.write_channel(
@@ -201,63 +257,27 @@ static void PWM_Set_Duty(uint8_t ch, float freq, float duty)
         duty
     );
 
+#if DEBUG_SERIAL_VERBOSE
     snprintf(msg, sizeof(msg), "PWM WRITE STATUS: %d\r\n", (int)status);
     Debug_Print(msg);
-
     Print_Frame("WRITE TX: ", pwm_dev.tx, pwm_dev.tx_len);
     Print_Frame("WRITE RX: ", pwm_dev.rx, pwm_dev.rx_len);
+#endif
 
     if (status != PWM4CH_OK)
     {
-        Debug_Print("PWM WRITE FAILED\r\n");
-        Debug_Print("Check RS485 wiring, slave ID and baud rate.\r\n");
-        Debug_Print("--------------------------------\r\n");
-        return;
-    }
-
-    Debug_Print("PWM WRITE SUCCESS\r\n");
-
-    /* Read back channel settings. */
-    Debug_Print("\r\nPWM READ REQUEST\r\n");
-
-    status = pwm_dev.read_channel(
-        &pwm_dev,
-        &pwm_bus,
-        ch
-    );
-
-    snprintf(msg, sizeof(msg), "PWM READ STATUS: %d\r\n", (int)status);
-    Debug_Print(msg);
-
-    Print_Frame("READ TX: ", pwm_dev.tx, pwm_dev.tx_len);
-    Print_Frame("READ RX: ", pwm_dev.rx, pwm_dev.rx_len);
-
-    if (status == PWM4CH_OK)
-    {
-        uint32_t freq_x100 =
-            (uint32_t)(pwm_dev.channel[ch - 1U].frequency_hz * 100.0f + 0.5f);
-        int duty_x100 =
-            (int)(pwm_dev.channel[ch - 1U].duty_percent * 100.0f + 0.5f);
-
-        snprintf(msg, sizeof(msg),
-                 "\r\nREADBACK SUCCESS\r\n"
-                 "CH%u FREQUENCY: %lu.%02lu Hz\r\n"
-                 "CH%u DUTY: %d.%02d %%\r\n",
-                 (unsigned int)ch,
-                 (unsigned long)(freq_x100 / 100U),
-                 (unsigned long)(freq_x100 % 100U),
-                 (unsigned int)ch,
-                 duty_x100 / 100,
-                 duty_x100 % 100);
-
+        snprintf(msg, sizeof(msg), "ERR PWM CH%u WRITE STATUS=%d\r\n",
+                 (unsigned int)ch, (int)status);
         Debug_Print(msg);
     }
+#if DEBUG_SERIAL_VERBOSE
     else
     {
-        Debug_Print("PWM READ FAILED\r\n");
+        Debug_Print("PWM WRITE SUCCESS\r\n");
     }
 
     Debug_Print("--------------------------------\r\n");
+#endif
 }
 
 /**
@@ -298,6 +318,219 @@ static void PWM_Step_To_Duty(uint8_t ch, float freq, float *cur_duty, float targ
 
     PWM_Set_Duty(ch, freq, next_duty);
     *cur_duty = next_duty;
+}
+
+/**
+  * @brief Print startup configuration summary to USART2.
+  */
+static void Print_Startup_Banner(void)
+{
+    char line[96];
+
+    Debug_Print("\r\n\r\n");
+    Debug_Print("========================================\r\n");
+    Debug_Print(" WAVESHARE MODBUS RTU PWM 4CH + RELAY 8CH\r\n");
+    Debug_Print(" STM32F446RE + AXL SBUS REMOTE\r\n");
+    Debug_Print("========================================\r\n");
+    snprintf(line, sizeof(line), "PWM Slave ID    : %u (CH1..CH4, 250 Hz)\r\n",
+             (unsigned int)PWM_SLAVE_ID);
+    Debug_Print(line);
+    snprintf(line, sizeof(line), "Relay Slave ID  : %u (CH1 = MOSFET Power)\r\n",
+             (unsigned int)RELAY_SLAVE_ID);
+    Debug_Print(line);
+    Debug_Print("Modbus UART     : USART1 (PB6/PB7, 9600 8N1)\r\n");
+    Debug_Print("SBUS UART       : USART3 (PC11 RX, 100000 9E2)\r\n");
+    Debug_Print("SBUS->PWM CH1   : CH2 (1000-170  -> 0-100%)\r\n");
+    Debug_Print("SBUS->PWM CH2   : CH2 (1000-1811 -> 0-100%)\r\n");
+    Debug_Print("SBUS->PWM CH3   : CH4 (1000-1811 -> 0-100%)\r\n");
+    Debug_Print("SBUS->PWM CH4   : CH4 (1000-170  -> 0-100%)\r\n");
+    Debug_Print("Ramp Up / Down  : 5.0% / 20.0% per 50 ms\r\n");
+    Debug_Print("========================================\r\n");
+}
+
+/**
+  * @brief Scan Modbus Slave IDs 1..max_id on RS485 and print responding devices.
+  */
+static void Modbus_Scan_IDs(uint8_t max_id)
+{
+    RELAY8CH_Device probe;
+    char msg[80];
+    uint8_t found = 0U;
+
+    Debug_Print("Scanning RS485 Slave IDs...\r\n");
+    PWM4CH_BusSetTimeout(&pwm_bus, 120U);
+
+    for (uint8_t id = 1U; id <= max_id; id++)
+    {
+        RELAY8CH_Init(&probe, id);
+        if (RELAY8CH_ReadVersion(&probe, &pwm_bus) == RELAY8CH_OK)
+        {
+            snprintf(msg, sizeof(msg), "  Found Slave ID: %u (FW V%u.%02u)\r\n",
+                     (unsigned int)id,
+                     (unsigned int)(probe.software_version / 100U),
+                     (unsigned int)(probe.software_version % 100U));
+            Debug_Print(msg);
+            found++;
+        }
+    }
+
+    PWM4CH_BusSetTimeout(&pwm_bus, RS485_TIMEOUT_MS);
+
+    if (found == 0U)
+    {
+        Debug_Print("  No Modbus slaves replied.\r\n");
+    }
+}
+
+/**
+  * @brief Read and print Slave ID, baudrate, parity, FW version, and CH1..CH4 settings for a PWM module.
+  */
+static void PWM_Print_Config(PWM4CH_Device *dev)
+{
+    char msg[128];
+    const char *parity_str = "Unknown";
+    PWM4CH_Status st;
+
+    Debug_Print("\r\n--- PWM MODULE CONFIG ---\r\n");
+    snprintf(msg, sizeof(msg), "Target Slave ID : %u\r\n", (unsigned int)dev->address);
+    Debug_Print(msg);
+
+    st = PWM4CH_ReadSerialParam(dev, &pwm_bus);
+    if (st == PWM4CH_OK)
+    {
+        if (dev->parity == 0U)      parity_str = "None";
+        else if (dev->parity == 1U) parity_str = "Even";
+        else if (dev->parity == 2U) parity_str = "Odd";
+
+        snprintf(msg, sizeof(msg),
+                 "Baudrate        : %lu (code %u)\r\nParity          : %s (%u)\r\n",
+                 (unsigned long)dev->baudrate, (unsigned int)dev->baudrate_code,
+                 parity_str, (unsigned int)dev->parity);
+        Debug_Print(msg);
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg), "Serial Param    : READ FAILED (%s)\r\n", PWM4CH_StrError(st));
+        Debug_Print(msg);
+    }
+
+    st = PWM4CH_ReadVersion(dev, &pwm_bus);
+    if (st == PWM4CH_OK)
+    {
+        snprintf(msg, sizeof(msg), "FW Version      : V%u.%02u\r\n",
+                 (unsigned int)(dev->software_version / 100U),
+                 (unsigned int)(dev->software_version % 100U));
+        Debug_Print(msg);
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg), "FW Version      : READ FAILED (%s)\r\n", PWM4CH_StrError(st));
+        Debug_Print(msg);
+    }
+
+    st = PWM4CH_ReadChannels(dev, &pwm_bus, 1U, PWM4CH_CHANNELS);
+    if (st == PWM4CH_OK)
+    {
+        for (uint8_t ch = 0U; ch < PWM4CH_CHANNELS; ch++)
+        {
+            uint32_t f_x100 = (uint32_t)(dev->channel[ch].frequency_hz * 100.0f + 0.5f);
+            uint32_t d_x100 = (uint32_t)(dev->channel[ch].duty_percent * 100.0f + 0.5f);
+            snprintf(msg, sizeof(msg), "CH%u             : %lu.%02lu Hz | %lu.%02lu %%\r\n",
+                     (unsigned int)(ch + 1U),
+                     (unsigned long)(f_x100 / 100U), (unsigned long)(f_x100 % 100U),
+                     (unsigned long)(d_x100 / 100U), (unsigned long)(d_x100 % 100U));
+            Debug_Print(msg);
+        }
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg), "Channels        : READ FAILED (%s)\r\n", PWM4CH_StrError(st));
+        Debug_Print(msg);
+    }
+
+    Debug_Print("-------------------------\r\n");
+}
+
+/**
+  * @brief Test Relay 8CH (all channels ON/OFF) then PWM 4CH (CH1..CH4 25% -> 0%) separately.
+  */
+static void Hardware_Self_Test(void)
+{
+    Debug_Print("\r\n=== PWM ONLY TEST (SLAVE ID 1) ===\r\n");
+    PWM_Print_Config(&pwm_dev);
+    for (uint8_t ch = 1U; ch <= PWM4CH_CHANNELS; ch++)
+    {
+        PWM_Set_Duty(ch, pwm_frequency, 25.0f);
+    }
+    HAL_Delay(2000);
+    for (uint8_t ch = 1U; ch <= PWM4CH_CHANNELS; ch++)
+    {
+        PWM_Set_Duty(ch, pwm_frequency, 0.0f);
+    }
+    Debug_Print("=== PWM ONLY TEST DONE ===\r\n\r\n");
+}
+
+/**
+  * @brief Set a relay channel (1..8) ON (1) or OFF (0) via Modbus RTU.
+  */
+static uint8_t Relay_Set_Channel(uint8_t ch, uint8_t state)
+{
+    RELAY8CH_Status status;
+    char msg[96];
+
+    if (ch < 1U || ch > RELAY8CH_CHANNELS)
+    {
+        Debug_Print("\r\nERROR: Invalid relay channel.\r\n");
+        return 0U;
+    }
+
+    state = state ? 1U : 0U;
+    status = RELAY8CH_WriteChannel(&relay_dev, &pwm_bus, ch, state);
+
+#if DEBUG_SERIAL_VERBOSE
+    snprintf(msg, sizeof(msg), "RELAY CH%u=%s STATUS=%d\r\n",
+             (unsigned int)ch,
+             state ? "ON" : "OFF",
+             (int)status);
+    Debug_Print(msg);
+    Print_Frame("RELAY TX: ", relay_dev.tx, relay_dev.tx_len);
+    Print_Frame("RELAY RX: ", relay_dev.rx, relay_dev.rx_len);
+#else
+    if (status != RELAY8CH_OK)
+    {
+        snprintf(msg, sizeof(msg), "ERR RELAY CH%u=%s STATUS=%d\r\n",
+                 (unsigned int)ch, state ? "ON" : "OFF", (int)status);
+        Debug_Print(msg);
+    }
+#endif
+
+    return (status == RELAY8CH_OK) ? 1U : 0U;
+}
+
+/**
+  * @brief Reset (turn OFF) a single relay channel (1..8) via Modbus RTU.
+  */
+static uint8_t Relay_Reset_Channel(uint8_t ch)
+{
+    return Relay_Set_Channel(ch, 0U);
+}
+
+/**
+  * @brief Reset (turn OFF) all 8 relay channels at once via Modbus RTU.
+  */
+static uint8_t Relay_Reset_All(void)
+{
+    RELAY8CH_Status status;
+    char msg[64];
+
+    status = RELAY8CH_WriteAll(&relay_dev, &pwm_bus, 0U);
+
+    snprintf(msg, sizeof(msg), "RELAY ALL=OFF STATUS=%d\r\n", (int)status);
+    Debug_Print(msg);
+    Print_Frame("RELAY TX: ", relay_dev.tx, relay_dev.tx_len);
+    Print_Frame("RELAY RX: ", relay_dev.rx, relay_dev.rx_len);
+
+    return (status == RELAY8CH_OK) ? 1U : 0U;
 }
 
 /**
@@ -496,6 +729,10 @@ static void Serial_Handle_Line(char *line)
         if (val >= min_duty && val <= 100.0f)
         {
             max_duty = val;
+            for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
+            {
+                ch_max_duty[i] = val;
+            }
             uint32_t mx_x100 = (uint32_t)(max_duty * 100.0f + 0.5f);
             snprintf(resp, sizeof(resp), "OK MAX_DUTY=%lu.%02lu\r\n",
                      (unsigned long)(mx_x100 / 100U), (unsigned long)(mx_x100 % 100U));
@@ -504,6 +741,24 @@ static void Serial_Handle_Line(char *line)
         else
         {
             Debug_Print("ERR MAX_DUTY range MIN_DUTY..100\r\n");
+        }
+    }
+    else if (strncmp(line, "MAX_DUTY", 8) == 0 && line[8] >= '1' && line[8] <= '4' && line[9] == '=')
+    {
+        uint8_t idx = (uint8_t)(line[8] - '1');
+        float val = strtof(line + 10, NULL);
+        if (val >= min_duty && val <= 100.0f)
+        {
+            ch_max_duty[idx] = val;
+            uint32_t mx_x100 = (uint32_t)(val * 100.0f + 0.5f);
+            snprintf(resp, sizeof(resp), "OK MAX_DUTY%u=%lu.%02lu\r\n",
+                     (unsigned int)(idx + 1U),
+                     (unsigned long)(mx_x100 / 100U), (unsigned long)(mx_x100 % 100U));
+            Debug_Print(resp);
+        }
+        else
+        {
+            Debug_Print("ERR MAX_DUTYn range MIN_DUTY..100\r\n");
         }
     }
     else if (strcmp(line, "GET") == 0)
@@ -576,7 +831,10 @@ int main(void)
   uint8_t sbus_init[PWM4CH_CHANNELS] = {0U, 0U, 0U, 0U};
   float target_duty[PWM4CH_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
   uint32_t last_tick = 0;
+  uint8_t emergency_latched = 0U;
+#if DEBUG_SERIAL_VERBOSE
   char msg[224];
+#endif
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -601,39 +859,25 @@ int main(void)
   MX_USART2_UART_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
-    /* Initialize RS485 Modbus bus - same settings as working code. */
+    /* Initialize RS485 Modbus bus shared by PWM 4CH and Relay 8CH. */
     PWM4CH_BusInit(
         &pwm_bus,
         &huart1,
         RS485_DE_RE_GPIO_Port,
         RS485_DE_RE_Pin,
         GPIO_PIN_SET,
-        300
+        RS485_TIMEOUT_MS
     );
 
-    /* Initialize PWM device with Modbus slave address 1. */
-    PWM4CH_Init(&pwm_dev, 1);
-
+    /* Initialize PWM 4CH (Slave ID 2) and Relay 8CH (Slave ID 1). */
+    PWM4CH_Init(&pwm_dev, PWM_SLAVE_ID);
+    RELAY8CH_Init(&relay_dev, RELAY_SLAVE_ID);
+    Relay_Reset_All();
+    
     /* Start SBUS reception on USART3 (PC11). */
     SBUS_Init();
 
-    Debug_Print("\r\n\r\n");
-    Debug_Print("========================================\r\n");
-    Debug_Print(" WAVESHARE MODBUS RTU PWM 4CH CONTROL\r\n");
-    Debug_Print(" STM32F446RE + AXL SBUS REMOTE\r\n");
-    Debug_Print("========================================\r\n");
-    Debug_Print("Modbus Slave ID : 1\r\n");
-    Debug_Print("Modbus UART     : USART1 (PB6/PB7, 9600 8N1)\r\n");
-    Debug_Print("SBUS UART       : USART3 (PC11 RX, 100000 9E2)\r\n");
-    Debug_Print("SBUS->PWM CH1   : CH2 (1000-170  -> 0-100%)\r\n");
-    Debug_Print("SBUS->PWM CH2   : CH2 (1000-1811 -> 0-100%)\r\n");
-    Debug_Print("SBUS->PWM CH3   : CH4 (1000-1811 -> 0-100%)\r\n");
-    Debug_Print("SBUS->PWM CH4   : CH4 (1000-170  -> 0-100%)\r\n");
-    Debug_Print("PWM Channels    : CH1..CH4\r\n");
-    Debug_Print("PWM Frequency   : 250 Hz\r\n");
-    Debug_Print("PWM Duty Range  : 0-100 %\r\n");
-    Debug_Print("Ramp Up / Down  : 5.0% / 20.0% per 50 ms\r\n");
-    Debug_Print("========================================\r\n");
+    Print_Startup_Banner();
 
     Debug_Print("Setting initial PWM CH1..CH4 duty to 0%.\r\n");
     for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
@@ -642,13 +886,24 @@ int main(void)
       current_duty[i] = 0.0f;
     }
 
+    Modbus_Scan_IDs(10U);
+#if HW_SELF_TEST_ENABLE
+    Hardware_Self_Test();
+#else
+    PWM_Print_Config(&pwm_dev);
+#endif
+
     /* Enable USART2 RX interrupt for live GUI commands. */
     HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(USART2_IRQn);
     HAL_UART_Receive_IT(&huart2, &uart2_rx_byte, 1);
 
-    Debug_Print("AXL SBUS remote control is active.\r\n");
-    HAL_Delay(500);
+    Debug_Print("Waiting for valid AXL SBUS remote signal...\r\n");
+    HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_RESET);
+    Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 0U);
+    Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+    Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
+    Relay_Set_Channel(RELAY_LAMP_RED_CH, 1U);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -658,6 +913,27 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    if (emergency_stop)
+    {
+      if (!emergency_latched)
+      {
+        emergency_latched = 1U;
+        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_RESET);
+        for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
+        {
+          PWM_Set_Duty(pwm_map[i].pwm_ch, pwm_frequency, 0.0f);
+          current_duty[i] = 0.0f;
+        }
+        Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_RED_CH, 1U);
+        Debug_Print("\r\nEMERGENCY STOP! Contactor OFF, Relay CH1 OFF, RED ON, PWM 0%. Reset MCU to restart.\r\n");
+      }
+      HAL_Delay(50);
+      continue;
+    }
+
     /* Process any incoming GUI commands immediately. */
     Serial_Process_Commands();
 
@@ -670,16 +946,90 @@ int main(void)
     /* Read latest SBUS frame from AXL receiver. */
     SBUS_GetData(&rc);
 
+    {
+      uint8_t sbus_ok = (rc.valid && !rc.failsafe &&
+                         rc.channel[SBUS_CH_R_VERT_IDX] >= SBUS_MIN_VALID_VAL &&
+                         rc.channel[SBUS_CH_L_HORIZ_IDX] >= SBUS_MIN_VALID_VAL) ? 1U : 0U;
+
+      /* Before first valid remote signal: keep Contactor + MOSFET OFF, RED lamp ON. */
+      if (!system_armed)
+      {
+        if (!sbus_ok)
+        {
+          continue;
+        }
+
+        /* Valid remote signal received: Contactor (PC0) ON first, then MOSFET Relay CH1, then GREEN. */
+        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
+        HAL_Delay(CONTACTOR_SETTLE_MS);
+        Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 1U);
+        Relay_Set_Channel(RELAY_LAMP_RED_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
+        system_armed = 1U;
+        Debug_Print("Valid SBUS link: Contactor ON -> MOSFET Relay CH1 ON -> GREEN ON.\r\n");
+      }
+      else
+      {
+        /* While armed, show YELLOW on temporary signal loss/failsafe, GREEN when active. */
+        static uint8_t prev_sbus_ok = 1U;
+        if (sbus_ok != prev_sbus_ok)
+        {
+          prev_sbus_ok = sbus_ok;
+          if (sbus_ok)
+          {
+            Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+            Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
+          }
+          else
+          {
+            Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
+            Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 1U);
+          }
+        }
+      }
+    }
+
+    /* Latch emergency stop when remote C1 button (SBUS CH11) toggles state. */
+    if (rc.valid && !rc.failsafe)
+    {
+      static uint8_t c1_initialized = 0U;
+      static uint8_t c1_initial_state = 0U;
+      uint16_t c1_val = rc.channel[SBUS_CH_C1_IDX];
+
+      if (c1_val > SBUS_C1_HIGH_THRESH || (c1_val >= 50U && c1_val < SBUS_C1_LOW_THRESH))
+      {
+        uint8_t c1_state = (c1_val > SBUS_C1_HIGH_THRESH) ? 1U : 0U;
+        if (!c1_initialized)
+        {
+          c1_initial_state = c1_state;
+          c1_initialized = 1U;
+        }
+        else if (c1_state != c1_initial_state)
+        {
+          emergency_stop = 1U;
+        }
+      }
+    }
+
+    if (emergency_stop)
+    {
+      continue;
+    }
+
     for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
     {
       const PWM_ChannelMap_t *m = &pwm_map[i];
       uint16_t min_v = (m->zero_val < m->full_val) ? m->zero_val : m->full_val;
       uint16_t max_v = (m->zero_val > m->full_val) ? m->zero_val : m->full_val;
 
-      if (rc.valid && !rc.failsafe)
+      uint16_t raw_ch = rc.channel[m->sbus_idx];
+      uint8_t ch_ready = (rc.valid && !rc.failsafe && raw_ch >= SBUS_MIN_VALID_VAL) ? 1U : 0U;
+
+      if (ch_ready)
       {
         SBUS_Filter_Channel(
-            rc.channel[m->sbus_idx],
+            raw_ch,
             min_v, max_v,
             &stable_sbus[i], &sbus_init[i]);
       }
@@ -688,9 +1038,9 @@ int main(void)
       {
         target_duty[i] = manual_duty;
       }
-      else if (!rc.valid || rc.failsafe)
+      else if (!ch_ready)
       {
-        /* Failsafe / signal lost: command 0% duty on all channels for safety. */
+        /* Failsafe / signal lost / receiver boot (0 frame): command 0% duty for safety. */
         target_duty[i] = 0.0f;
       }
       else
@@ -699,17 +1049,19 @@ int main(void)
                             ? (stable_sbus[i] - m->zero_val)
                             : (m->zero_val - stable_sbus[i]);
         float span = (float)(max_v - min_v);
-        float mapped = min_duty + (((float)dist * (max_duty - min_duty)) / span);
+        float ch_max = (ch_max_duty[i] >= min_duty) ? ch_max_duty[i] : min_duty;
+        float mapped = min_duty + (((float)dist * (ch_max - min_duty)) / span);
         target_duty[i] = (float)((uint32_t)(mapped * 10.0f + 0.5f)) / 10.0f;
       }
     }
 
+#if DEBUG_SERIAL_VERBOSE
     /* Emit machine-readable status for the serial monitor. */
     {
       uint32_t frq_x100 = (uint32_t)(pwm_frequency * 100.0f + 0.5f);
       snprintf(msg, sizeof(msg),
                "STAT CH2=%u CH4=%u VALID=%u FAILSAFE=%u "
-               "CUR1=%lu.%02lu CUR2=%lu.%02lu CUR3=%lu.%02lu CUR4=%lu.%02lu FREQ=%lu.%02lu\r\n",
+               "CUR1=%lu.%02lu CUR2=%lu.%02lu CUR3=%lu.%02lu CUR4=%lu.%02lu FREQ=%lu.%02lu MOSFET_PWR=%u\r\n",
                (unsigned int)rc.channel[SBUS_CH_R_VERT_IDX],
                (unsigned int)rc.channel[SBUS_CH_L_HORIZ_IDX],
                (unsigned int)rc.valid,
@@ -722,9 +1074,29 @@ int main(void)
                (unsigned long)((uint32_t)(current_duty[2] * 100.0f + 0.5f) % 100U),
                (unsigned long)((uint32_t)(current_duty[3] * 100.0f + 0.5f) / 100U),
                (unsigned long)((uint32_t)(current_duty[3] * 100.0f + 0.5f) % 100U),
-               (unsigned long)(frq_x100 / 100U), (unsigned long)(frq_x100 % 100U));
+               (unsigned long)(frq_x100 / 100U), (unsigned long)(frq_x100 % 100U),
+               (unsigned int)((relay_dev.relay_state >> (RELAY_MOSFET_POWER_CH - 1U)) & 1U));
       Debug_Print(msg);
     }
+#endif
+
+#if SBUS_PRINT_AUX_CHANNELS
+    {
+      static uint32_t aux_tick = 0U;
+      if ((HAL_GetTick() - aux_tick) >= 250U)
+      {
+        char aux_msg[128];
+        aux_tick = HAL_GetTick();
+        snprintf(aux_msg, sizeof(aux_msg),
+                 "SBUS AUX CH5=%u CH6=%u CH7=%u CH8=%u CH9=%u CH10=%u CH11=%u CH12=%u\r\n",
+                 (unsigned int)rc.channel[4], (unsigned int)rc.channel[5],
+                 (unsigned int)rc.channel[6], (unsigned int)rc.channel[7],
+                 (unsigned int)rc.channel[8], (unsigned int)rc.channel[9],
+                 (unsigned int)rc.channel[10], (unsigned int)rc.channel[11]);
+        Debug_Print(aux_msg);
+      }
+    }
+#endif
 
     /* Step CH1..CH4 toward their latest target duties. */
     for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
@@ -923,7 +1295,13 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-
+  /* Configure Contactor control pin PC0 (starts OFF) */
+  HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = CONTACTOR_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(CONTACTOR_GPIO_Port, &GPIO_InitStruct);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 

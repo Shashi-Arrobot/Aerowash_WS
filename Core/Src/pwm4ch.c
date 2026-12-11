@@ -1,3 +1,48 @@
+/*
+ * pwm4ch.c - Waveshare Modbus RTU PWM 4CH Driver
+ *
+ * Dependencies:
+ *   - pwm4ch.h, modbus_crc.h (ModbusCRC_Calc), STM32 HAL UART/GPIO
+ *
+ * Quick Usage Reference (each function with an example):
+ *
+ * 1. Initialize RS485 bus & device (must be called before any read/write):
+ *    PWM4CH_BusInit(&pwm_bus, &huart1, RS485_DE_RE_GPIO_Port, RS485_DE_RE_Pin, GPIO_PIN_SET, 300);
+ *    PWM4CH_BusSetTimeout(&pwm_bus, 300);            // Optional: change bus timeout (ms)
+ *    PWM4CH_Init(&pwm_dev, 1);                       // Connect using current Slave ID (default 1)
+ *
+ * 2. Write / Read single channel (ch = 1..4):
+ *    PWM4CH_WriteFrequency(&pwm_dev, &pwm_bus, 1, 250.0f);       // Set CH1 freq = 250 Hz
+ *    PWM4CH_ReadFrequency(&pwm_dev, &pwm_bus, 1);                // Result in pwm_dev.channel[0].frequency_hz
+ *    PWM4CH_WriteDuty(&pwm_dev, &pwm_bus, 1, 50.0f);             // Set CH1 duty = 50%
+ *    PWM4CH_ReadDuty(&pwm_dev, &pwm_bus, 1);                     // Result in pwm_dev.channel[0].duty_percent
+ *    PWM4CH_WriteChannel(&pwm_dev, &pwm_bus, 1, 250.0f, 50.0f);  // Set CH1 freq & duty together
+ *    PWM4CH_ReadChannel(&pwm_dev, &pwm_bus, 1);                  // Read CH1 freq & duty
+ *
+ * 3. Write / Read multiple channels:
+ *    PWM4CH_Output vals[4] = {{250.0f, 10.0f}, {250.0f, 20.0f}, {250.0f, 0.0f}, {250.0f, 0.0f}};
+ *    PWM4CH_WriteChannels(&pwm_dev, &pwm_bus, 1, 4, vals);       // Write CH1..CH4
+ *    PWM4CH_ReadChannels(&pwm_dev, &pwm_bus, 1, 4);              // Read CH1..CH4
+ *
+ * 4. Change Slave ID (one-time setup, saved in module EEPROM):
+ *    // Step 1: Connect ONLY this module on RS485 (disconnect other slaves with same ID).
+ *    // Step 2: Init with its CURRENT Slave ID, then write the NEW Slave ID (1..255):
+ *    PWM4CH_Init(&pwm_dev, 1);                                   // Current ID = 1
+ *    PWM4CH_WriteAddress(&pwm_dev, &pwm_bus, 3);                 // Change to new ID = 3
+ *    // Step 3: Remove WriteAddress call and update PWM_SLAVE_ID in main.c to 3.
+ *
+ * 5. Device config & version:
+ *    PWM4CH_ReadSerialParam(&pwm_dev, &pwm_bus);                 // Reads parity & baudrate
+ *    PWM4CH_WriteSerialParam(&pwm_dev, &pwm_bus, 0, 3);          // Set parity=None (0), baud=38400 (3)
+ *      // Parity codes : 0=None, 1=Even, 2=Odd
+ *      // Baud codes   : 0=4800, 1=9600, 2=19200, 3=38400, 4=57600, 5=115200
+ *    PWM4CH_ReadAddress(&pwm_dev, &pwm_bus);                     // Result in pwm_dev.address
+ *    PWM4CH_ReadVersion(&pwm_dev, &pwm_bus);                     // Result in pwm_dev.software_version
+ *
+ * 6. Utilities:
+ *    uint32_t baud = PWM4CH_BaudrateFromCode(1);                 // Returns 9600
+ *    const char *err = PWM4CH_StrError(status);                  // Human-readable status string
+ */
 #include "pwm4ch.h"
 
 #include "modbus_crc.h"
