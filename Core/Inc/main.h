@@ -49,6 +49,8 @@ extern "C" {
 
 /* USER CODE END EM */
 
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -61,6 +63,8 @@ void Error_Handler(void);
 #define B1_GPIO_Port GPIOC
 #define RS485_DE_RE_Pin GPIO_PIN_1
 #define RS485_DE_RE_GPIO_Port GPIOH
+#define Contactor_Pin GPIO_PIN_0
+#define Contactor_GPIO_Port GPIOC
 #define SERIAL_USART_TX_Pin GPIO_PIN_2
 #define SERIAL_USART_TX_GPIO_Port GPIOA
 #define SERIAL_USART_RX_Pin GPIO_PIN_3

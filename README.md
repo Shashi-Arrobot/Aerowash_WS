@@ -57,26 +57,38 @@ Every **`50 ms`** (`PWM_RAMP_INTERVAL`), the STM32 runs the following pipeline:
 
 | Interface | Pins | Settings | Connected Device |
 | :--- | :--- | :--- | :--- |
-| **USART1 (RS485)** | `PB6` (TX), `PB7` (RX), `RS485_DE_RE` | `9600` baud, `8N1` | Waveshare PWM 4CH (ID `1`) & Relay 8CH (ID `2`, CH1 = MOSFET Power) |
+| **USART1 (RS485)** | `PB6` (TX), `PB7` (RX), `PH1` (`RS485_DE_RE`) | `9600` baud, `8N1` | Waveshare PWM 4CH (**ID `2`**) & Relay 8CH (**ID `1`**) |
 | **USART2 (USB/GUI)** | `PA2` (TX), `PA3` (RX) | `115200` baud, `8N1` | PC Serial Monitor / Python Control GUI |
 | **USART3 (SBUS)** | `PC11` (RX) | `100000` baud, `9E2` | AXL SBUS Receiver (externally inverted) |
-| **GPIO** | `POWER_EA`, `PC0` | Digital Out | Power enable (`POWER=ON/OFF`) & status pin |
+| **GPIO** | `PC0` (`CONTACTOR_Pin`) | Digital Out (starts LOW) | Main Contactor control |
+| **TIM4_CH4 PWM** | `PB9` (`CURTIS_PWM_Pin`) | `1 kHz` hardware PWM (`AF2`) | Curtis 1253 `J1-3` (`PWM_J3`, via 0–5 V RC filter) |
+
+### Relay 8CH (Slave ID `1`) Channel Map
+- **CH1:** MOSFET board power supply
+- **CH2:** Tower lamp **RED** (waiting for valid SBUS / Emergency Stop)
+- **CH3:** Tower lamp **YELLOW** (in operation / signal lost)
+- **CH4:** Tower lamp **GREEN** (armed & idle)
+- **CH5:** Emergency **Buzzer** (ON only on `C1` Emergency Stop)
+- **CH6:** Curtis 1253 Keyswitch **`KS_DRIVE`** (`J1-1`)
 
 ---
 
 ## What You Need to Do (Setup & Usage)
 
 1. **Flash & Power the System:**
-   - Build and flash the STM32CubeIDE project (`STM32_adc.ioc`) to the **STM32F446RE**.
-   - On boot, the STM32 sets all 4 PWM channels to `0%` duty and enters **SBUS mode**.
-   - Make sure the RC transmitter is powered on and bound; otherwise, failsafe holds all outputs at `0%`.
+   - Build and flash [`Aerowash.ioc`](Aerowash.ioc) in STM32CubeIDE to the **STM32F446RE**.
+   - On boot, PWM CH1–CH4 are set to `0%`, `PB9` is set to `0%`, Contactor (`PC0`) and MOSFET (`CH1`) are OFF, and Tower Lamp **RED (`CH2`)** turns ON until a valid SBUS link is received.
+   - Once valid SBUS arrives: **Contactor (`PC0`) ON** → `200 ms` → **MOSFET (`CH1`) ON** → **Curtis `KS_DRIVE` (`CH6`) ON** → `PB9` set to `CURTIS_DEFAULT_DUTY` → **GREEN (`CH4`) ON**.
+   - Pressing **`C1` (`SBUS CH11`)** latches **Emergency Stop** (Contactor OFF, `PB9` `0%`, PWM `0%`, `CH1` & `CH6` OFF, `RED` + `Buzzer` ON) until MCU reset.
 
-2. **Tune Parameters for Your Valves / Actuators:**
-   - Use the Python GUI (`python3 pwm_control_gui.py`) or a serial terminal at `115200` baud (`USART2`) to adjust:
-     - `FREQ=<1..20000>` — e.g., `200–250 Hz` for proportional solenoid coils, or `1000–2000 Hz` for 0–10 V RC-filtered inputs (see [`prefered values.txt`](prefered%20values.txt)).
-     - `MIN_DUTY` / `MAX_DUTY` — e.g., `0.0%` to `83.3%` to cap a 12 V supply at 10 V.
-     - `STEP` / `INTERVAL` / `DEADBAND` — adjust ramp smoothness and stick deadband.
-     - `MODE=MANUAL` + `DUTY=<0..100>` — test outputs without the joystick, or `MODE=SBUS` to return to RC control.
+2. **STM32CubeMX (`Aerowash.ioc`) Note for Future Regenerations:**
+   - `PC0` (`CONTACTOR_Pin`) and `PB9` (`TIM4_CH4` PWM) are currently initialized inside `USER CODE` blocks in [`Core/Src/main.c`](Core/Src/main.c), so no `.ioc` change is required to build right now.
+   - To keep `Aerowash.ioc` in sync when updating CubeMX:
+     - **`PC0`:** Set as `GPIO_Output` (Label: `CONTACTOR`).
+     - **`PB9` (`TIM4`):** Under **Timers → TIM4**, set **Channel4** to `PWM Generation CH4`, `Prescaler = 15`, `Counter Period (ARR) = 999` (`1 kHz` at `16 MHz` APB1), `auto-reload preload = Enable`, `Pulse = 0`.
 
-3. **Items to Check in the Code:**
-   - **GUI Telemetry Sync:** [`pwm_control_gui.py`](pwm_control_gui.py) currently parses single-channel `STAT` lines, whereas [`Core/Src/main.c`](Core/Src/main.c) outputs multi-channel `STAT CH2=... CH4=... VALID=... FAILSAFE=... CUR1=... CUR2=... CUR3=... CUR4=... FREQ=...`. Update `STAT_RE` in `pwm_control_gui.py` if you want live multi-channel readouts in the GUI.
+3. **Serial Commands (`USART2`, `115200` baud):**
+   - `FREQ=<1..20000>`, `STEP=<0.1..100>`, `INTERVAL=<10..5000>`, `DEADBAND=<0..500>`
+   - `MIN_DUTY=<0..100>`, `MAX_DUTY=<0..100>`, `MAX_DUTY1..4=<0..100>`
+   - `CURTIS=<0..100>` — set `PB9` (`TIM4_CH4`) duty live
+   - `MODE=MANUAL` + `DUTY=<0..100>`, or `MODE=SBUS`, `GET`

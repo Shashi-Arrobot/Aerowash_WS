@@ -66,6 +66,8 @@ typedef struct
 #define RELAY_LAMP_YELLOW_CH    3U     /* Relay CH3: Tower lamp YELLOW */
 #define RELAY_LAMP_GREEN_CH     4U     /* Relay CH4: Tower lamp GREEN */
 #define RELAY_BUZZER_CH         5U     /* Relay CH5: Buzzer (Emergency only) */
+#define RELAY_CURTIS_SPD1_CH    7U     /* Relay CH7: Curtis Speed Select 1 (25%) */
+#define RELAY_CURTIS_SPD2_CH    8U     /* Relay CH8: Curtis Speed Select 2 (+25% = 50%) */
 #define CONTACTOR_GPIO_Port     GPIOC
 #define CONTACTOR_Pin           GPIO_PIN_0
 #define RS485_TIMEOUT_MS        300U
@@ -74,6 +76,7 @@ typedef struct
 
 /* ---- PWM Defaults & Ramping ---- */
 #define PWM_DEFAULT_FREQ_HZ     150.0f
+#define CURTIS_DEFAULT_DUTY     0.0f   /* Keep PB9 at 0% (using CH7/CH8 speed select instead) */
 #define PWM_CH1_MAX_DUTY        100.0f /* Max duty % for PWM CH1 at full stick */
 #define PWM_CH2_MAX_DUTY        100.0f /* Max duty % for PWM CH2 at full stick */
 #define PWM_CH3_MAX_DUTY        100.0f /* Max duty % for PWM CH3 at full stick */
@@ -110,6 +113,8 @@ typedef struct
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+TIM_HandleTypeDef htim4;
+
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
@@ -126,7 +131,7 @@ static float ramp_down_step = PWM_RAMP_DOWN_STEP;
 static uint32_t ramp_interval_ms = PWM_RAMP_INTERVAL;
 static uint32_t sbus_deadband = SBUS_DEFAULT_DEADBAND;
 static uint8_t manual_mode = 0U;
-static float manual_duty = 0.0f;
+static float manual_ch_duty[PWM4CH_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
 static float min_duty = 0.0f;
 static float max_duty = 100.0f;
 static float ch_max_duty[PWM4CH_CHANNELS] = {
@@ -136,6 +141,7 @@ static float ch_max_duty[PWM4CH_CHANNELS] = {
     PWM_CH4_MAX_DUTY
 };
 static float current_duty[PWM4CH_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
+static float curtis_duty = 0.0f;
 static volatile uint8_t emergency_stop = 0U;
 static uint8_t system_armed = 0U;
 
@@ -158,6 +164,7 @@ static void MX_GPIO_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_USART3_UART_Init(void);
+static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
 static void Debug_Print(const char *msg);
 static void Print_Startup_Banner(void);
@@ -170,6 +177,7 @@ static void PWM_Step_To_Duty(uint8_t ch, float freq, float *cur_duty, float targ
 static uint8_t Relay_Set_Channel(uint8_t ch, uint8_t state);
 static uint8_t Relay_Reset_Channel(uint8_t ch);
 static uint8_t Relay_Reset_All(void);
+static void Curtis_PWM_SetDuty(float duty_percent);
 static uint16_t SBUS_Filter_Channel(uint16_t raw, uint16_t min_val, uint16_t max_val,
                                     uint16_t *stable, uint8_t *initialized);
 static void Serial_Process_Commands(void);
@@ -535,6 +543,24 @@ static uint8_t Relay_Reset_All(void)
 }
 
 /**
+  * @brief Set Curtis 1253 throttle PWM duty (0.0 .. 100.0 %) on PB9 (TIM4_CH4).
+  */
+static void Curtis_PWM_SetDuty(float duty_percent)
+{
+    if (duty_percent < 0.0f)
+    {
+        duty_percent = 0.0f;
+    }
+    else if (duty_percent > 100.0f)
+    {
+        duty_percent = 100.0f;
+    }
+
+    curtis_duty = duty_percent;
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, (uint32_t)(duty_percent * 10.0f + 0.5f));
+}
+
+/**
   * @brief Clamp an SBUS channel to [min_val, max_val] and apply deadband hysteresis.
   */
 static uint16_t SBUS_Filter_Channel(uint16_t raw, uint16_t min_val, uint16_t max_val,
@@ -612,7 +638,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   */
 static void Serial_Handle_Line(char *line)
 {
-    char resp[180];
+    char resp[256];
 
     if (strncmp(line, "FREQ=", 5) == 0)
     {
@@ -639,9 +665,12 @@ static void Serial_Handle_Line(char *line)
         float val = strtof(line + 5, NULL);
         if (val >= 0.0f && val <= 100.0f)
         {
-            manual_duty = val;
+            for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
+            {
+                manual_ch_duty[i] = val;
+            }
             manual_mode = 1U;
-            uint32_t d_x100 = (uint32_t)(manual_duty * 100.0f + 0.5f);
+            uint32_t d_x100 = (uint32_t)(val * 100.0f + 0.5f);
             snprintf(resp, sizeof(resp), "OK DUTY=%lu.%02lu MODE=MANUAL\r\n",
                      (unsigned long)(d_x100 / 100U), (unsigned long)(d_x100 % 100U));
             Debug_Print(resp);
@@ -651,6 +680,25 @@ static void Serial_Handle_Line(char *line)
             Debug_Print("ERR DUTY range 0..100\r\n");
         }
     }
+    else if (strncmp(line, "DUTY", 4) == 0 && line[4] >= '1' && line[4] <= '4' && line[5] == '=')
+    {
+        uint8_t idx = (uint8_t)(line[4] - '1');
+        float val = strtof(line + 6, NULL);
+        if (val >= 0.0f && val <= 100.0f)
+        {
+            manual_ch_duty[idx] = val;
+            manual_mode = 1U;
+            uint32_t d_x100 = (uint32_t)(val * 100.0f + 0.5f);
+            snprintf(resp, sizeof(resp), "OK DUTY%u=%lu.%02lu MODE=MANUAL\r\n",
+                     (unsigned int)(idx + 1U),
+                     (unsigned long)(d_x100 / 100U), (unsigned long)(d_x100 % 100U));
+            Debug_Print(resp);
+        }
+        else
+        {
+            Debug_Print("ERR DUTYn range 0..100\r\n");
+        }
+    }
     else if (strcmp(line, "MODE=SBUS") == 0)
     {
         manual_mode = 0U;
@@ -658,7 +706,7 @@ static void Serial_Handle_Line(char *line)
     }
     else if (strcmp(line, "MODE=MANUAL") == 0)
     {
-        uint32_t d_x100 = (uint32_t)(manual_duty * 100.0f + 0.5f);
+        uint32_t d_x100 = (uint32_t)(manual_ch_duty[0] * 100.0f + 0.5f);
         manual_mode = 1U;
         snprintf(resp, sizeof(resp), "OK MODE=MANUAL DUTY=%lu.%02lu\r\n",
                  (unsigned long)(d_x100 / 100U), (unsigned long)(d_x100 % 100U));
@@ -762,15 +810,124 @@ static void Serial_Handle_Line(char *line)
             Debug_Print("ERR MAX_DUTYn range MIN_DUTY..100\r\n");
         }
     }
+    else if (strncmp(line, "CURTIS=", 7) == 0)
+    {
+        float val = strtof(line + 7, NULL);
+        if (val >= 0.0f && val <= 100.0f)
+        {
+            uint32_t c_x100 = (uint32_t)(val * 100.0f + 0.5f);
+            Curtis_PWM_SetDuty(val);
+            snprintf(resp, sizeof(resp), "OK CURTIS=%lu.%02lu\r\n",
+                     (unsigned long)(c_x100 / 100U), (unsigned long)(c_x100 % 100U));
+            Debug_Print(resp);
+        }
+        else
+        {
+            Debug_Print("ERR CURTIS range 0..100\r\n");
+        }
+    }
+    else if (strncmp(line, "RELAY", 5) == 0 && line[5] >= '1' && line[5] <= '8' && line[6] == '=')
+    {
+        uint8_t ch = (uint8_t)(line[5] - '0');
+        if (strcmp(line + 7, "ON") == 0)
+        {
+            if (Relay_Set_Channel(ch, 1U))
+            {
+                snprintf(resp, sizeof(resp), "OK RELAY%u=ON RELAY=0x%02X\r\n",
+                         (unsigned int)ch, (unsigned int)relay_dev.relay_state);
+                Debug_Print(resp);
+            }
+            else
+            {
+                Debug_Print("ERR RELAY write failed\r\n");
+            }
+        }
+        else if (strcmp(line + 7, "OFF") == 0)
+        {
+            if (Relay_Set_Channel(ch, 0U))
+            {
+                snprintf(resp, sizeof(resp), "OK RELAY%u=OFF RELAY=0x%02X\r\n",
+                         (unsigned int)ch, (unsigned int)relay_dev.relay_state);
+                Debug_Print(resp);
+            }
+            else
+            {
+                Debug_Print("ERR RELAY write failed\r\n");
+            }
+        }
+        else
+        {
+            Debug_Print("ERR RELAY use ON or OFF\r\n");
+        }
+    }
+    else if (strcmp(line, "RELAY_ALL=OFF") == 0)
+    {
+        if (Relay_Reset_All())
+        {
+            Debug_Print("OK RELAY_ALL=OFF RELAY=0x00\r\n");
+        }
+        else
+        {
+            Debug_Print("ERR RELAY_ALL write failed\r\n");
+        }
+    }
+    else if (strcmp(line, "CONTACTOR=ON") == 0)
+    {
+        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
+        Debug_Print("OK CONTACTOR=ON\r\n");
+    }
+    else if (strcmp(line, "CONTACTOR=OFF") == 0)
+    {
+        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_RESET);
+        Debug_Print("OK CONTACTOR=OFF\r\n");
+    }
+    else if (strcmp(line, "STAT?") == 0)
+    {
+        uint32_t frq_x100 = (uint32_t)(pwm_frequency * 100.0f + 0.5f);
+        uint32_t cur_x100 = (uint32_t)(curtis_duty * 100.0f + 0.5f);
+        uint8_t cont = (HAL_GPIO_ReadPin(CONTACTOR_GPIO_Port, CONTACTOR_Pin) == GPIO_PIN_SET) ? 1U : 0U;
+        snprintf(resp, sizeof(resp),
+                 "STAT CH2=%u CH4=%u VALID=%u FAILSAFE=%u "
+                 "CUR1=%lu.%02lu CUR2=%lu.%02lu CUR3=%lu.%02lu CUR4=%lu.%02lu FREQ=%lu.%02lu "
+                 "RELAY=0x%02X CONTACTOR=%u ARMED=%u ESTOP=%u CURTIS=%lu.%02lu\r\n",
+                 (unsigned int)rc.channel[SBUS_CH_R_VERT_IDX],
+                 (unsigned int)rc.channel[SBUS_CH_L_HORIZ_IDX],
+                 (unsigned int)rc.valid,
+                 (unsigned int)rc.failsafe,
+                 (unsigned long)((uint32_t)(current_duty[0] * 100.0f + 0.5f) / 100U),
+                 (unsigned long)((uint32_t)(current_duty[0] * 100.0f + 0.5f) % 100U),
+                 (unsigned long)((uint32_t)(current_duty[1] * 100.0f + 0.5f) / 100U),
+                 (unsigned long)((uint32_t)(current_duty[1] * 100.0f + 0.5f) % 100U),
+                 (unsigned long)((uint32_t)(current_duty[2] * 100.0f + 0.5f) / 100U),
+                 (unsigned long)((uint32_t)(current_duty[2] * 100.0f + 0.5f) % 100U),
+                 (unsigned long)((uint32_t)(current_duty[3] * 100.0f + 0.5f) / 100U),
+                 (unsigned long)((uint32_t)(current_duty[3] * 100.0f + 0.5f) % 100U),
+                 (unsigned long)(frq_x100 / 100U), (unsigned long)(frq_x100 % 100U),
+                 (unsigned int)relay_dev.relay_state,
+                 (unsigned int)cont,
+                 (unsigned int)system_armed,
+                 (unsigned int)emergency_stop,
+                 (unsigned long)(cur_x100 / 100U), (unsigned long)(cur_x100 % 100U));
+        Debug_Print(resp);
+    }
     else if (strcmp(line, "GET") == 0)
     {
         uint32_t f_x100 = (uint32_t)(pwm_frequency * 100.0f + 0.5f);
         uint32_t s_x100 = (uint32_t)(ramp_step * 100.0f + 0.5f);
-        uint32_t md_x100 = (uint32_t)(manual_duty * 100.0f + 0.5f);
+        uint32_t md_x100 = (uint32_t)(manual_ch_duty[0] * 100.0f + 0.5f);
         uint32_t mn_x100 = (uint32_t)(min_duty * 100.0f + 0.5f);
         uint32_t mx_x100 = (uint32_t)(max_duty * 100.0f + 0.5f);
+        uint32_t m1_x100 = (uint32_t)(ch_max_duty[0] * 100.0f + 0.5f);
+        uint32_t m2_x100 = (uint32_t)(ch_max_duty[1] * 100.0f + 0.5f);
+        uint32_t m3_x100 = (uint32_t)(ch_max_duty[2] * 100.0f + 0.5f);
+        uint32_t m4_x100 = (uint32_t)(ch_max_duty[3] * 100.0f + 0.5f);
+        uint32_t cur_x100 = (uint32_t)(curtis_duty * 100.0f + 0.5f);
+        uint8_t cont = (HAL_GPIO_ReadPin(CONTACTOR_GPIO_Port, CONTACTOR_Pin) == GPIO_PIN_SET) ? 1U : 0U;
         snprintf(resp, sizeof(resp),
-                 "CFG FREQ=%lu.%02lu STEP=%lu.%02lu INTERVAL=%lu DEADBAND=%lu MODE=%s MANUAL_DUTY=%lu.%02lu MIN_DUTY=%lu.%02lu MAX_DUTY=%lu.%02lu\r\n",
+                 "CFG FREQ=%lu.%02lu STEP=%lu.%02lu INTERVAL=%lu DEADBAND=%lu MODE=%s "
+                 "MANUAL_DUTY=%lu.%02lu MIN_DUTY=%lu.%02lu MAX_DUTY=%lu.%02lu "
+                 "MAX_DUTY1=%lu.%02lu MAX_DUTY2=%lu.%02lu MAX_DUTY3=%lu.%02lu MAX_DUTY4=%lu.%02lu "
+                 "CURTIS=%lu.%02lu CONTACTOR=%u RELAY=0x%02X\r\n",
                  (unsigned long)(f_x100 / 100U), (unsigned long)(f_x100 % 100U),
                  (unsigned long)(s_x100 / 100U), (unsigned long)(s_x100 % 100U),
                  (unsigned long)ramp_interval_ms,
@@ -778,7 +935,14 @@ static void Serial_Handle_Line(char *line)
                  manual_mode ? "MANUAL" : "SBUS",
                  (unsigned long)(md_x100 / 100U), (unsigned long)(md_x100 % 100U),
                  (unsigned long)(mn_x100 / 100U), (unsigned long)(mn_x100 % 100U),
-                 (unsigned long)(mx_x100 / 100U), (unsigned long)(mx_x100 % 100U));
+                 (unsigned long)(mx_x100 / 100U), (unsigned long)(mx_x100 % 100U),
+                 (unsigned long)(m1_x100 / 100U), (unsigned long)(m1_x100 % 100U),
+                 (unsigned long)(m2_x100 / 100U), (unsigned long)(m2_x100 % 100U),
+                 (unsigned long)(m3_x100 / 100U), (unsigned long)(m3_x100 % 100U),
+                 (unsigned long)(m4_x100 / 100U), (unsigned long)(m4_x100 % 100U),
+                 (unsigned long)(cur_x100 / 100U), (unsigned long)(cur_x100 % 100U),
+                 (unsigned int)cont,
+                 (unsigned int)relay_dev.relay_state);
         Debug_Print(resp);
     }
     else if (line[0] != '\0')
@@ -859,7 +1023,12 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
   MX_USART3_UART_Init();
+  MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+    /* Start PB9 (TIM4_CH4) PWM at 0% duty before Curtis KSI turns on. */
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, 0U);
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);
+
     /* Initialize RS485 Modbus bus shared by PWM 4CH and Relay 8CH. */
     PWM4CH_BusInit(
         &pwm_bus,
@@ -919,18 +1088,21 @@ int main(void)
       if (!emergency_latched)
       {
         emergency_latched = 1U;
+        Curtis_PWM_SetDuty(0.0f);
         HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_RESET);
         for (uint8_t i = 0U; i < PWM4CH_CHANNELS; i++)
         {
           PWM_Set_Duty(pwm_map[i].pwm_ch, pwm_frequency, 0.0f);
           current_duty[i] = 0.0f;
         }
+        Relay_Set_Channel(RELAY_CURTIS_SPD1_CH, 0U);
+        Relay_Set_Channel(RELAY_CURTIS_SPD2_CH, 0U);
         Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 0U);
         Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 0U);
         Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
         Relay_Set_Channel(RELAY_LAMP_RED_CH, 1U);
         Relay_Set_Channel(RELAY_BUZZER_CH, 1U);
-        Debug_Print("\r\nEMERGENCY STOP! Contactor OFF, Relay CH1 OFF, RED+BUZZER ON, PWM 0%. Reset MCU to restart.\r\n");
+        Debug_Print("\r\nEMERGENCY STOP! Contactor OFF, Relay CH1/CH7/CH8 OFF, RED+BUZZER ON, PWM 0%. Reset MCU to restart.\r\n");
       }
       HAL_Delay(50);
       continue;
@@ -952,23 +1124,28 @@ int main(void)
                        rc.channel[SBUS_CH_R_VERT_IDX] >= SBUS_MIN_VALID_VAL &&
                        rc.channel[SBUS_CH_L_HORIZ_IDX] >= SBUS_MIN_VALID_VAL) ? 1U : 0U;
 
-    /* Before first valid remote signal: keep Contactor + MOSFET OFF, RED lamp ON. */
+    /* Before first valid remote signal: wait for SBUS unless GUI Manual Mode is active. */
     if (!system_armed)
     {
-      if (!sbus_ok)
+      if (sbus_ok)
+      {
+        /* Valid remote signal received: Contactor (PC0) ON -> MOSFET CH1 ON -> Curtis CH7+CH8 ON (50%) -> GREEN ON. */
+        HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
+        HAL_Delay(CONTACTOR_SETTLE_MS);
+        Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 1U);
+        Curtis_PWM_SetDuty(0.0f);
+        Relay_Set_Channel(RELAY_CURTIS_SPD1_CH, 1U);
+        Relay_Set_Channel(RELAY_CURTIS_SPD2_CH, 1U);
+        Relay_Set_Channel(RELAY_LAMP_RED_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
+        Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
+        system_armed = 1U;
+        Debug_Print("Valid SBUS link: Contactor ON -> MOSFET CH1 ON -> Curtis CH7/CH8 ON (50%) -> GREEN ON.\r\n");
+      }
+      else if (!manual_mode)
       {
         continue;
       }
-
-      /* Valid remote signal received: Contactor (PC0) ON first, then MOSFET Relay CH1, then GREEN. */
-      HAL_GPIO_WritePin(CONTACTOR_GPIO_Port, CONTACTOR_Pin, GPIO_PIN_SET);
-      HAL_Delay(CONTACTOR_SETTLE_MS);
-      Relay_Set_Channel(RELAY_MOSFET_POWER_CH, 1U);
-      Relay_Set_Channel(RELAY_LAMP_RED_CH, 0U);
-      Relay_Set_Channel(RELAY_LAMP_YELLOW_CH, 0U);
-      Relay_Set_Channel(RELAY_LAMP_GREEN_CH, 1U);
-      system_armed = 1U;
-      Debug_Print("Valid SBUS link: Contactor ON -> MOSFET Relay CH1 ON -> GREEN ON.\r\n");
     }
 
     /* Latch emergency stop when remote C1 button (SBUS CH11) toggles state. */
@@ -1017,7 +1194,7 @@ int main(void)
 
       if (manual_mode)
       {
-        target_duty[i] = manual_duty;
+        target_duty[i] = manual_ch_duty[i];
       }
       else if (!ch_ready)
       {
@@ -1159,6 +1336,55 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief TIM4 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM4_Init(void)
+{
+
+  /* USER CODE BEGIN TIM4_Init 0 */
+
+  /* USER CODE END TIM4_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM4_Init 1 */
+
+  /* USER CODE END TIM4_Init 1 */
+  htim4.Instance = TIM4;
+  htim4.Init.Prescaler = 15;
+  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim4.Init.Period = 999;
+  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_PWM_Init(&htim4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM4_Init 2 */
+
+  /* USER CODE END TIM4_Init 2 */
+  HAL_TIM_MspPostInit(&htim4);
+
+}
+
+/**
   * @brief USART1 Initialization Function
   * @param None
   * @retval None
@@ -1279,6 +1505,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(RS485_DE_RE_GPIO_Port, RS485_DE_RE_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(Contactor_GPIO_Port, Contactor_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin : B1_Pin */
@@ -1293,6 +1522,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(RS485_DE_RE_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : Contactor_Pin */
+  GPIO_InitStruct.Pin = Contactor_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(Contactor_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LD2_Pin */
   GPIO_InitStruct.Pin = LD2_Pin;
